@@ -1,0 +1,14 @@
+dist/
+.vs/
+bin/
+obj/
+target/
+auth.json
+*.dpapi
+profiles.json
+settings.json
+.env
+.env.*
+/src/
+/cdx_1/
+/stitch_cdx_ui_design_redesign/
