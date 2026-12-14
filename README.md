@@ -4,6 +4,16 @@ CDX показывает, сколько лимита Codex осталось н�
 
 **[Скачать установщик для Windows x64](https://github.com/Archezxxx/CDX/releases/latest/download/CDX-Setup.exe)** · [Запустить без установки](https://github.com/Archezxxx/CDX/releases/latest/download/CDX.exe) · [Все релизы](https://github.com/Archezxxx/CDX/releases)
 
+## CDX за 37 секунд
+
+[![Смотреть презентацию CDX на ariet.site](docs/cdx-presentation.jpg)](https://ariet.site/project.html?id=cdx)
+
+**[Смотреть презентацию](https://ariet.site/project.html?id=cdx)** · [Открыть MP4](https://ariet.site/assets/videos/cdx.mp4)
+
+В ролике показано, как проверить остаток лимитов, сменить профиль и настроить виджет. Озвучка на русском языке, субтитры на русском, английском и кыргызском.
+
+## Главное окно и виджет
+
 <p>
   <img src="docs/accounts.png" width="58%" alt="Список демо-профилей с остатком лимитов и временем до сброса">
   <img src="docs/widget.png" width="34%" alt="Виджет с лимитами профилей и показателями компьютера">
