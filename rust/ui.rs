@@ -626,14 +626,28 @@ impl App {
     }
 
     fn refresh(&mut self, reason: Refresh) {
-        if self.store.profiles.is_empty() {
-            self.status = "Сначала добавьте аккаунты.".into();
-            unsafe {
-                self.redraw();
-            }
+        if self.busy.is_some() || self.renaming.is_some() {
             return;
         }
-        let previous_status = matches!(reason, Refresh::Automatic).then(|| self.status.clone());
+        let was_empty = self.store.profiles.is_empty();
+        if was_empty {
+            if let Err(error) = self.store.reload_if_empty() {
+                self.status = error;
+                unsafe { self.redraw() };
+                return;
+            }
+            if self.store.profiles.is_empty() {
+                if matches!(reason, Refresh::Manual) {
+                    self.status = "Сохранённых профилей пока нет.".into();
+                    unsafe { self.redraw() };
+                }
+                return;
+            }
+            self.store.detect_active();
+            unsafe { self.relist() };
+        }
+        let previous_status =
+            (!was_empty && matches!(reason, Refresh::Automatic)).then(|| self.status.clone());
         self.kickoff(
             "Обновляем лимиты Codex…",
             false,
@@ -947,10 +961,7 @@ impl App {
     unsafe fn update_controls(&self) {
         let idle = self.busy.is_none() && self.renaming.is_none();
         EnableWindow(self.main.list, idle as i32);
-        EnableWindow(
-            self.main.button(REFRESH),
-            (idle && !self.store.profiles.is_empty()) as i32,
-        );
+        EnableWindow(self.main.button(REFRESH), idle as i32);
         for id in [IMPORT, SETTINGS] {
             EnableWindow(self.main.button(id), idle as i32);
         }
@@ -1349,11 +1360,7 @@ impl App {
     unsafe fn on_timer(&mut self) {
         self.finish();
         let now = Instant::now();
-        if now >= self.next_poll
-            && self.busy.is_none()
-            && self.renaming.is_none()
-            && !self.store.profiles.is_empty()
-        {
+        if now >= self.next_poll && self.busy.is_none() && self.renaming.is_none() {
             self.next_poll = now + Duration::from_secs(120);
             self.refresh(Refresh::Automatic);
         }

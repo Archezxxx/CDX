@@ -30,6 +30,7 @@ pub const HIDE_CONSOLE: u32 = 0x08000000;
 const ENTROPY: &[u8] = b"CDX.Windows.Profile.v1";
 const SIGN_IN: &str = "Подключите аккаунт повторно.";
 const STORAGE_ERROR: &str = "Не удалось записать локальные данные CDX.";
+const CODEX_CACHE: &str = "Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/CDX";
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
@@ -160,24 +161,44 @@ impl Default for Preferences {
 
 #[derive(Clone)]
 pub struct Store {
-    pub root: PathBuf,
+    root: PathBuf,
+    profile_root: PathBuf,
     live: PathBuf,
     pub profiles: Vec<Profile>,
     pub active: String,
     pub demo: bool,
 }
 
+fn load_profiles(local: &Path) -> Result<(PathBuf, Vec<Profile>)> {
+    // A process launched by the packaged Codex app can see a virtualized
+    // LocalAppData. Keep the index and its DPAPI files in the same directory.
+    let standard = local.join("CDX");
+    for dir in [standard.clone(), local.join(CODEX_CACHE)] {
+        match fs::read(dir.join("profiles.json")) {
+            Ok(bytes) => {
+                let profiles = serde_json::from_slice(strip_bom(&bytes))
+                    .map_err(|_| "Не удалось прочитать профили CDX.")?;
+                // An explicit empty list can mean the last profile was deleted.
+                return Ok((dir, profiles));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("Не удалось открыть локальные профили CDX.".into()),
+        }
+    }
+    Ok((standard, Vec::new()))
+}
+
 impl Store {
     pub fn open(demo: bool) -> Result<Self> {
-        let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Не найден LOCALAPPDATA.")?)
-            .join("CDX");
+        let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Не найден LOCALAPPDATA.")?);
+        let root = local.join("CDX");
         let live = env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".codex")))
             .ok_or("Не найден каталог Codex.")?;
-        let profiles = if demo {
+        let (profile_root, profiles) = if demo {
             let now = unix_now();
-            [
+            let profiles = [
                 ("work", "Максим · Рабочий", 8.0, 41.0, 102),
                 ("personal", "Личный · Основной", 92.0, 75.0, 250),
                 ("studio", "Резерв · Студия", 64.0, 81.0, 185),
@@ -204,17 +225,14 @@ impl Store {
                 checked: now,
                 ..Default::default()
             })
-            .collect()
+            .collect();
+            (root.clone(), profiles)
         } else {
-            match fs::read(root.join("profiles.json")) {
-                Ok(data) => serde_json::from_slice(strip_bom(&data))
-                    .map_err(|_| "Не удалось прочитать профили CDX.")?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(_) => return Err("Не удалось открыть локальные профили CDX.".into()),
-            }
+            load_profiles(&local)?
         };
         let mut store = Self {
             root,
+            profile_root,
             live,
             profiles,
             active: String::new(),
@@ -234,6 +252,14 @@ impl Store {
             }
         }
         Ok(store)
+    }
+
+    pub fn reload_if_empty(&mut self) -> Result<()> {
+        if !self.demo && self.profiles.is_empty() {
+            let local = self.root.parent().ok_or("Не найден LOCALAPPDATA.")?;
+            (self.profile_root, self.profiles) = load_profiles(local)?;
+        }
+        Ok(())
     }
 
     pub fn preferences(&self) -> Preferences {
@@ -562,6 +588,7 @@ impl Store {
     }
 
     fn upsert(&mut self, auth: &[u8], account: Option<&Value>, name: Option<&str>) -> Result<()> {
+        self.reload_if_empty()?;
         let id = identity(auth)?;
         self.store_auth(&id, auth)?;
         let mut next = self.profiles.clone();
@@ -583,7 +610,7 @@ impl Store {
             p.name = Some(name.into());
         }
         let bytes = serde_json::to_vec(&next).map_err(|_| STORAGE_ERROR)?;
-        atomic_write(&self.root.join("profiles.json"), &bytes)?;
+        atomic_write(&self.profile_root.join("profiles.json"), &bytes)?;
         self.profiles = next;
         Ok(())
     }
@@ -593,14 +620,17 @@ impl Store {
             return Ok(());
         }
         let data = serde_json::to_vec(&self.profiles).map_err(|_| STORAGE_ERROR)?;
-        atomic_write(&self.root.join("profiles.json"), &data)
+        atomic_write(&self.profile_root.join("profiles.json"), &data)
     }
 
     fn vault(&self, id: &str) -> Result<PathBuf> {
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(SIGN_IN.into());
         }
-        Ok(self.root.join("profiles").join(format!("{id}.dpapi")))
+        Ok(self
+            .profile_root
+            .join("profiles")
+            .join(format!("{id}.dpapi")))
     }
 
     fn load_auth(&self, id: &str) -> Result<Vec<u8>> {
@@ -932,7 +962,7 @@ impl Rpc {
         };
         rpc.call(
             "initialize",
-            Some(json!({"clientInfo":{"name":"cdx","title":"CDX","version":"0.2.0"}})),
+            Some(json!({"clientInfo":{"name":"cdx","title":"CDX","version":env!("CARGO_PKG_VERSION")}})),
             stop,
         )?;
         rpc.send(&json!({"method":"initialized"}))?;
@@ -1028,6 +1058,60 @@ impl Drop for Rpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_packaged_profiles_after_an_empty_start_and_keeps_the_vault_together() {
+        let scratch = Isolated::new(&env::temp_dir().join("cdx-store-tests"), None).unwrap();
+        let local = &scratch.0;
+        let root = local.join("CDX");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("settings.json"), b"{}").unwrap();
+        let (profile_root, profiles) = load_profiles(local).unwrap();
+        assert!(profiles.is_empty());
+        let mut store = Store {
+            root: root.clone(),
+            profile_root,
+            live: local.join("live"),
+            profiles,
+            active: String::new(),
+            demo: false,
+        };
+        let cached = local.join(CODEX_CACHE);
+        fs::create_dir_all(cached.join("profiles")).unwrap();
+        let id = "a".repeat(64);
+        let index = json!([{"Id": id, "Name": "Saved"}]);
+        fs::write(cached.join("profiles.json"), index.to_string()).unwrap();
+        let vault = cached.join("profiles").join(format!("{id}.dpapi"));
+        fs::write(&vault, dpapi(b"test-only session", true).unwrap()).unwrap();
+
+        store.reload_if_empty().unwrap();
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.load_auth(&id).unwrap(), b"test-only session");
+        store.rename(&id, "Updated".into()).unwrap();
+        assert_eq!(load_profiles(local).unwrap().1[0].title(), "Updated");
+        assert!(!root.join("profiles.json").exists());
+        store.remove(&id).unwrap();
+        assert!(!vault.exists());
+        assert!(load_profiles(local).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn existing_local_index_takes_priority_even_if_empty_or_damaged() {
+        let scratch = Isolated::new(&env::temp_dir().join("cdx-store-tests"), None).unwrap();
+        let local = &scratch.0;
+        let root = local.join("CDX");
+        let cached = local.join(CODEX_CACHE);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&cached).unwrap();
+        fs::write(cached.join("profiles.json"), br#"[{"Id":"other"}]"#).unwrap();
+        let index = root.join("profiles.json");
+        fs::write(&index, br#"[{"Id":"local"}]"#).unwrap();
+        assert_eq!(load_profiles(local).unwrap().1[0].id, "local");
+        fs::write(&index, b"[]").unwrap();
+        assert!(load_profiles(local).unwrap().1.is_empty());
+        fs::write(&index, b"invalid").unwrap();
+        assert!(load_profiles(local).is_err());
+    }
 
     fn profile(id: &str, remaining: &[f64], now: u64) -> Profile {
         Profile {
